@@ -1,0 +1,185 @@
+# fl_orchestrator.py
+# End-to-end FL loop with baselines + AWA, global testing, and logging
+import os, math, copy, time, json
+import numpy as np
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+from non_iid_split import make_client_loaders, make_global_test_loader, set_seed
+from proposed_awa_setup import OrdinalModel, awa_aggregate, model_to_vector, vector_to_model
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# ----- Dummy dataset generator (replace with your real dataset loader) -----
+def make_synthetic_dataset(n=10000, d=128, k=5):
+    set_seed(42)
+    X = torch.randn(n, d)
+    # ordinal labels via linear projection + noise
+    z = X[:, :1].squeeze() + 0.5 * torch.randn(n)
+    bins = torch.quantile(z, torch.linspace(0, 1, k+1)[1:-1])
+    y = torch.bucketize(z, bins)  # 0..k-1
+    ds = TensorDataset(X, y)
+    return ds
+
+# ----- Training and eval -----
+def train_one_epoch(model, loader, optimizer, loss_fn, clip_grad=5.0):
+    model.train()
+    total = 0.0
+    for xb, yb in loader:
+        xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+        optimizer.zero_grad()
+        out = model(xb)
+        # Simple loss: cross-entropy on a linear head derived from ordinal outputs
+        if isinstance(out, tuple):   # CLM-like
+            logits, cutpoints = out
+            # map to k classes (toy mapping)
+            k = cutpoints.numel() + 1
+            logits = logits.repeat(1, k)  # naive placeholder for demo
+        else:                        # CORAL logits (K-1) -> map to K via cumulative probabilities
+            logits = out
+            k = logits.shape[1] + 1
+            # convert CORAL outputs to class logits proxy
+            logits = torch.nn.functional.pad(logits, (0,1), value=0.0)
+        loss = loss_fn(logits, yb)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), clip_grad)
+        optimizer.step()
+        total += loss.item() * xb.size(0)
+    return total / max(1, len(loader.dataset))
+
+@torch.no_grad()
+def evaluate_global(model, loader):
+    model.eval()
+    correct = 0; total = 0
+    for xb, yb in loader:
+        xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+        out = model(xb)
+        if isinstance(out, tuple):
+            logits, cutpoints = out
+            k = cutpoints.numel() + 1
+            logits = logits.repeat(1, k)
+        else:
+            logits = out
+            k = logits.shape[1] + 1
+            logits = torch.nn.functional.pad(logits, (0,1), value=0.0)
+        pred = logits.argmax(dim=1)
+        correct += (pred == yb).sum().item()
+        total += yb.numel()
+    return correct / max(1, total)
+
+# ----- Federated round -----
+def local_train_return_model(global_model, loader, lr, epochs=5, optimizer_name="adam"):
+    model = copy.deepcopy(global_model).to(DEVICE)
+    opt = torch.optim.Adam(model.parameters(), lr=lr) if optimizer_name == "adam" \
+        else torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9)
+    loss_fn = nn.CrossEntropyLoss()
+    grad_hist = []
+    for _ in range(epochs):
+        loss = train_one_epoch(model, loader, opt, loss_fn)
+        # record a gradient snapshot (proxy)
+        grad_vec = model_to_vector(model).detach().cpu()
+        grad_hist.append(grad_vec)
+    return model.cpu(), grad_hist
+
+def fedavg_aggregate(client_models, sizes):
+    vecs = [model_to_vector(m).unsqueeze(0) for m in client_models]
+    M = torch.cat(vecs, dim=0)  # [C, P]
+    weights = torch.tensor([s / sum(sizes) for s in sizes]).unsqueeze(1)
+    gvec = (weights * M).sum(dim=0)
+    return gvec, weights.squeeze(1).tolist()
+
+def fedprox_step(global_model, client_model, mu=0.01):
+    # Proximal regularization applied during local training (simplified: post-hoc interpolation)
+    g = model_to_vector(global_model)
+    c = model_to_vector(client_model)
+    prox = (1 - mu) * c + mu * g
+    vector_to_model(prox, client_model)
+    return client_model
+
+def run_fl(
+    num_clients=5, rounds=30, local_epochs=5, batch_size=64, alpha=0.5,
+    model_type="coral", lr=1e-3, agg="AWA", beta=0.5, tau=0.05, seed=42,
+    log_dir="runs"
+):
+    os.makedirs(log_dir, exist_ok=True)
+    set_seed(seed)
+
+    # Data
+    train_ds = make_synthetic_dataset(n=12000, d=128, k=5)
+    test_ds  = make_synthetic_dataset(n=3000, d=128, k=5)
+    labels = np.array([y.item() for _, y in train_ds])
+
+    client_loaders, sizes = make_client_loaders(train_ds, labels, num_clients=num_clients, alpha=alpha, batch_size=batch_size)
+    test_loader = DataLoader(test_ds, batch_size=256, shuffle=False)
+
+    # Global model
+    base = OrdinalModel(in_dim=128, hidden=64, num_classes=5, model_type=model_type).to(DEVICE)
+    vector = model_to_vector(base).detach().clone()
+
+    history = {"round": [], "global_acc": [], "weights": []}
+
+    for r in range(1, rounds + 1):
+        start = time.time()
+        # Local updates
+        client_models, utilities = [], []
+        for i in range(num_clients):
+            cm, gh = local_train_return_model(base, client_loaders[i], lr=lr, epochs=local_epochs,
+                                              optimizer_name=("adam" if model_type == "coral" else "sgd"))
+            # Prox adjustment (if chosen)
+            if agg.lower() == "fedprox":
+                cm = fedprox_step(base, cm, mu=0.01)
+            client_models.append(cm)
+            # Utility only for AWA
+            if agg.lower() == "awa":
+                from proposed_awa_setup import compute_client_utility
+                utilities.append(compute_client_utility(cm, gh))
+
+        # Aggregation
+        if agg.lower() == "fedavg":
+            gvec, w = fedavg_aggregate(client_models, [len(l.dataset) for l in client_loaders])
+        elif agg.lower() == "fedsgd":
+            # Simulate FedSGD by averaging after 1 local epoch already done
+            gvec, w = fedavg_aggregate(client_models, [len(l.dataset) for l in client_loaders])
+        elif agg.lower() == "fedprox":
+            gvec, w = fedavg_aggregate(client_models, [len(l.dataset) for l in client_loaders])
+        else:  # AWA
+            gvec, w = awa_aggregate(client_models, utilities, [len(l.dataset) for l in client_loaders],
+                                    beta=beta, tau=tau)
+
+        # Update global
+        vector_to_model(gvec, base)
+
+        # Evaluate
+        acc = evaluate_global(base, test_loader)
+        history["round"].append(r)
+        history["global_acc"].append(float(acc))
+        history["weights"].append([float(x) for x in w])
+
+        dur = time.time() - start
+        print(f"[Round {r:02d}] acc={acc:.4f} time={dur:.2f}s agg={agg}")
+
+    # Save logs + final config
+    out = {
+        "config": dict(num_clients=num_clients, rounds=rounds, local_epochs=local_epochs,
+                       batch_size=batch_size, alpha=alpha, model_type=model_type,
+                       lr=lr, agg=agg, beta=beta, tau=tau, seed=seed),
+        "history": history
+    }
+    with open(os.path.join(log_dir, f"log_{agg.lower()}_{model_type}.json"), "w") as f:
+        json.dump(out, f, indent=2)
+    return out
+
+if __name__ == "__main__":
+    # Examples:
+    # Proposed AWA + CORAL
+    run_fl(num_clients=5, rounds=30, local_epochs=5, alpha=0.5,
+           model_type="coral", lr=1e-3, agg="AWA", beta=0.5, tau=0.05, log_dir="runs")
+
+    # CLM + FedAvg
+    run_fl(num_clients=5, rounds=30, local_epochs=5, alpha=0.5,
+           model_type="clm", lr=1e-2, agg="FedAvg", log_dir="runs")
+
+    # CORAL + FedProx
+    run_fl(num_clients=5, rounds=30, local_epochs=5, alpha=0.5,
+           model_type="coral", lr=1e-3, agg="FedProx", log_dir="runs")
