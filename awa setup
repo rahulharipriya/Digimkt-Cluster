@@ -1,0 +1,107 @@
+# proposed_awa_setup.py
+# AWA aggregation with utility-based client weights (feature importance + stability proxy)
+import copy
+import math
+import numpy as np
+import torch
+import torch.nn as nn
+from typing import Dict, List
+
+# ----- Simple models: CORAL head for ordinal, CLM-like linear ordinal (toy) -----
+class SmallBackbone(nn.Module):
+    def __init__(self, in_dim=128, hidden=64):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, hidden), nn.ReLU(),
+            nn.Linear(hidden, hidden), nn.ReLU()
+        )
+    def forward(self, x): return self.net(x)
+
+class CoralHead(nn.Module):
+    """ CORAL: K-1 logits; ordinal probabilities recovered from cumulative outputs. """
+    def __init__(self, hidden=64, num_classes=5):
+        super().__init__()
+        self.fc = nn.Linear(hidden, num_classes - 1)
+    def forward(self, h): return self.fc(h)  # logits (K-1)
+
+class CLMHead(nn.Module):
+    """ Very simplified ordinal link (for demonstration). """
+    def __init__(self, hidden=64, num_classes=5):
+        super().__init__()
+        self.fc = nn.Linear(hidden, 1)
+        self.cutpoints = nn.Parameter(torch.arange(num_classes - 1, dtype=torch.float))
+    def forward(self, h):  # returns scalar + thresholds
+        return self.fc(h), self.cutpoints
+
+class OrdinalModel(nn.Module):
+    def __init__(self, in_dim=128, hidden=64, num_classes=5, model_type="coral"):
+        super().__init__()
+        self.backbone = SmallBackbone(in_dim=in_dim, hidden=hidden)
+        self.model_type = model_type
+        if model_type == "coral":
+            self.head = CoralHead(hidden=hidden, num_classes=num_classes)
+        else:
+            self.head = CLMHead(hidden=hidden, num_classes=num_classes)
+        self.num_classes = num_classes
+
+    def forward(self, x):
+        h = self.backbone(x)
+        return self.head(h)
+
+# ----- Utility scoring for AWA -----
+@torch.no_grad()
+def gini_feature_importance(model: nn.Module) -> float:
+    """ Proxy: use L1 distribution over backbone weights as feature 'importance' dispersion. """
+    weights = []
+    for n, p in model.named_parameters():
+        if "backbone" in n and p.requires_grad:
+            weights.append(p.detach().abs().flatten())
+    if not weights:
+        return 1.0
+    w = torch.cat(weights)
+    w = (w / (w.sum() + 1e-8)).cpu().numpy()
+    w_sorted = np.sort(w)
+    cum = np.cumsum(w_sorted)
+    gini = 1 - 2 * np.trapz(cum, dx=1/len(cum))  # normalized area-based proxy
+    return float(max(1e-3, gini))
+
+@torch.no_grad()
+def gradient_stability(last_grads: List[torch.Tensor]) -> float:
+    """ Stability proxy: inverse of gradient variance across steps (higher is more stable). """
+    if len(last_grads) < 2: return 1.0
+    # stack flattened gradients
+    G = torch.stack([g.flatten() for g in last_grads], dim=0)  # [T, P]
+    var = G.var(dim=0).mean().item()
+    return 1.0 / (1e-6 + var)
+
+def compute_client_utility(model: nn.Module, grad_history: List[torch.Tensor]) -> float:
+    fi = gini_feature_importance(model)             # feature importance proxy
+    stab = gradient_stability(grad_history[-3:])    # last 3 steps
+    return float(fi * stab)
+
+def model_to_vector(model: nn.Module) -> torch.Tensor:
+    return torch.cat([p.data.flatten() for p in model.parameters()])
+
+def vector_to_model(vec: torch.Tensor, model: nn.Module):
+    idx = 0
+    for p in model.parameters():
+        num = p.numel()
+        p.data.copy_(vec[idx:idx+num].view_as(p))
+        idx += num
+
+def awa_aggregate(client_models: List[nn.Module], utilities: List[float], sizes: List[int], beta: float = 0.5, tau: float = 0.05):
+    """
+    AWA global = sum_i w_i * theta_i, where w_i ∝ (utility_i) * (n_i^beta), with floor tau.
+    """
+    util = np.array(utilities, dtype=float)
+    n = np.array(sizes, dtype=float)
+    raw = util * (n ** beta)
+    raw = np.maximum(raw, tau)
+    w = raw / (raw.sum() + 1e-8)
+
+    # stack client vectors and weight-average
+    vecs = [model_to_vector(m).unsqueeze(0) for m in client_models]
+    M = torch.cat(vecs, dim=0)          # [C, P]
+    W = torch.tensor(w, dtype=M.dtype).unsqueeze(1)  # [C,1]
+    gvec = (W * M).sum(dim=0)           # [P]
+    return gvec, w.tolist()
