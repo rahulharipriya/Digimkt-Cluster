@@ -1,0 +1,52 @@
+# non_iid_split.py
+# Reproducible non-IID label partitions via Dirichlet sampling
+import numpy as np
+import torch
+from torch.utils.data import Subset, DataLoader
+from collections import defaultdict
+from typing import List, Tuple, Dict
+
+def set_seed(seed: int = 42):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+def dirichlet_partition(labels: np.ndarray, num_clients: int, alpha: float = 0.5) -> List[List[int]]:
+    """
+    Split indices of a dataset with class labels into num_clients partitions
+    using a Dirichlet(alpha) prior per class to induce non-IID label skew.
+    """
+    set_seed(42)
+    labels = np.asarray(labels)
+    num_classes = int(labels.max()) + 1
+    idx_by_class = [np.where(labels == c)[0] for c in range(num_classes)]
+    client_indices = [[] for _ in range(num_clients)]
+    for c in range(num_classes):
+        idx_c = idx_by_class[c]
+        np.random.shuffle(idx_c)
+        # proportions for this class across clients
+        portions = np.random.dirichlet(alpha=[alpha] * num_clients)
+        # split idx_c according to portions
+        splits = (np.cumsum(portions) * len(idx_c)).astype(int)[:-1]
+        chunks = np.split(idx_c, splits)
+        for i, chunk in enumerate(chunks):
+            client_indices[i].extend(chunk.tolist())
+    for i in range(num_clients):
+        np.random.shuffle(client_indices[i])
+    return client_indices
+
+def make_client_loaders(dataset, labels, num_clients: int = 5, alpha: float = 0.5,
+                        batch_size: int = 64, shuffle: bool = True, num_workers: int = 0
+) -> Tuple[List[DataLoader], Dict[int, int]]:
+    """
+    Returns a list of PyTorch DataLoaders (one per client) and a size dict.
+    """
+    parts = dirichlet_partition(np.array(labels), num_clients=num_clients, alpha=alpha)
+    loaders, sizes = [], {}
+    for i, idxs in enumerate(parts):
+        subset = Subset(dataset, idxs)
+        loaders.append(DataLoader(subset, batch_size=batch_size, shuffle=shuffle, num_workers=num_workers))
+        sizes[i] = len(idxs)
+    return loaders, sizes
+
+def make_global_test_loader(test_dataset, batch_size: int = 128, num_workers: int = 0):
+    return DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
